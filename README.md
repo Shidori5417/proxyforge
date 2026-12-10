@@ -205,12 +205,14 @@ passwords in the output.
 
 ## Saving the survivors
 
-`--save` writes only the proxies that answered, with their detected scheme and
-credentials included, so the file can be fed straight back in:
+`--save` writes only the proxies that answered, with their detected scheme.
+Credentials are masked by default. Include `--show-credentials` when you need a
+reusable authenticated proxy list. The switch also displays credentials in
+terminal output. Export files use owner-only permissions on Unix.
 
 ```bash
-proxyforge -i proxies.txt --detect --save alive.txt
-proxyforge -i alive.txt --alive-only --country tr --save-append tr.txt
+proxyforge -i proxies.txt --detect --show-credentials --save alive.txt
+proxyforge -i alive.txt --alive-only --country tr --show-credentials --save tr.txt --save-append
 ```
 
 `--save-format json` (or `csv`) keeps every field instead. Interrupting with

@@ -217,22 +217,9 @@ fn save_alive(cli: &Cli, alive: &[CheckResult]) -> Result<()> {
         return Ok(());
     };
 
-    let text = render_alive(alive, cli.save_format);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(!cli.save_append)
-        .append(cli.save_append)
-        .open(path)
+    let text = render_alive(alive, cli.save_format, cli.show_credentials);
+    proxyforge::output::write_export(path, &text, cli.save_append)
         .with_context(|| format!("cannot write `{}`", path))?;
-
-    use std::io::Write as _;
-    file.write_all(text.as_bytes())
-        .with_context(|| format!("cannot write `{}`", path))?;
-
-    if !cli.quiet {
-        eprintln!("saved {} alive proxies to {}", alive.len(), path);
-    }
     Ok(())
 }
 
