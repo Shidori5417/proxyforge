@@ -212,7 +212,7 @@ fn export(app: &mut Dashboard, view: &View) {
     }
 
     let count = text.lines().count();
-    match std::fs::write(path, text) {
+    match crate::output::write_export(path, &text, false) {
         Ok(()) => app.notice(format!("exported {count} endpoints to {path}")),
         Err(error) => app.notice(format!("cannot write {path}: {error}")),
     }

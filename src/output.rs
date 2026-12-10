@@ -181,22 +181,51 @@ impl Report {
     }
 }
 
-/// Renders only the alive results for `--save`. Credentials are written in
-/// full: the file exists to be fed back into the tool.
-pub fn render_alive(results: &[CheckResult], format: SaveFormat) -> String {
+/// Writes an export with owner-only permissions on Unix.
+pub fn write_export(path: &str, text: &str, append: bool) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).append(append);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    if !append {
+        file.set_len(0)?;
+    }
+    file.write_all(text.as_bytes())
+}
+
+/// Renders only the alive results for `--save`. Credentials require explicit opt-in.
+pub fn render_alive(results: &[CheckResult], format: SaveFormat, show_credentials: bool) -> String {
     let alive: Vec<&CheckResult> = results.iter().filter(|result| result.alive).collect();
 
     match format {
         SaveFormat::Endpoints => {
             let mut output = String::new();
             for result in alive {
-                output.push_str(&result.proxy.to_url());
+                let proxy = if show_credentials {
+                    result.proxy.to_url()
+                } else {
+                    result.proxy.redacted()
+                };
+                output.push_str(&proxy);
                 output.push('\n');
             }
             output
         }
         SaveFormat::Json => {
-            let rows: Vec<Row> = alive.iter().map(|result| Row::new(result, true)).collect();
+            let rows: Vec<Row> = alive
+                .iter()
+                .map(|result| Row::new(result, show_credentials))
+                .collect();
             match serde_json::to_string_pretty(&rows) {
                 Ok(mut text) => {
                     text.push('\n');
@@ -208,7 +237,7 @@ pub fn render_alive(results: &[CheckResult], format: SaveFormat) -> String {
         SaveFormat::Csv => {
             let mut writer = csv::Writer::from_writer(Vec::new());
             for result in alive {
-                let _ = writer.serialize(Row::new(result, true));
+                let _ = writer.serialize(Row::new(result, show_credentials));
             }
             writer
                 .into_inner()
@@ -681,12 +710,32 @@ mod tests {
         assert_eq!(value[0]["asn"], 3320);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn export_restricts_permissions_on_existing_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_export(path.to_str().unwrap(), "first", false).unwrap();
+        write_export(path.to_str().unwrap(), "second", true).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "firstsecond");
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
     #[test]
     fn render_alive_keeps_endpoints_with_credentials() {
         let mut result = alive(2, 100, "1.1.1.1");
         result.proxy = Proxy::new(Protocol::Socks5, "10.0.0.1", 1080)
             .with_credentials("user", Some("secret".into()));
-        let text = render_alive(&[result, dead(1)], SaveFormat::Endpoints);
+        for format in [SaveFormat::Json, SaveFormat::Csv, SaveFormat::Endpoints] {
+            let redacted = render_alive(std::slice::from_ref(&result), format, false);
+            assert!(!redacted.contains("secret"));
+        }
+        let text = render_alive(&[result, dead(1)], SaveFormat::Endpoints, true);
         assert_eq!(text, "socks5://user:secret@10.0.0.1:1080\n");
     }
 
@@ -694,12 +743,12 @@ mod tests {
     fn render_alive_supports_json_and_csv() {
         let results = vec![alive(2, 100, "1.1.1.1"), dead(1)];
 
-        let json = render_alive(&results, SaveFormat::Json);
+        let json = render_alive(&results, SaveFormat::Json, false);
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(value.as_array().unwrap().len(), 1);
         assert_eq!(value[0]["alive"], true);
 
-        let csv = render_alive(&results, SaveFormat::Csv);
+        let csv = render_alive(&results, SaveFormat::Csv, false);
         assert!(csv.starts_with("proxy,protocol,host,port,alive"));
         assert_eq!(csv.lines().count(), 2);
     }
