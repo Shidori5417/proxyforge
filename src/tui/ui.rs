@@ -34,20 +34,16 @@ const KEYS: &[(&str, &str)] = &[
 ];
 const HELP: &[(&str, &str)] = &[
     ("q / Esc", "quit the dashboard"),
-    ("? ", "toggle this help"),
-    (
-        "e",
-        "export the visible alive endpoints to proxyforge-export.txt",
-    ),
-    ("r", "re-check the selected proxy"),
+    ("?", "toggle this help"),
     ("↑ / k", "select previous proxy"),
     ("↓ / j", "select next proxy"),
     ("PgUp/PgDn", "move one page"),
     ("g / G", "first / last proxy"),
     ("f", "cycle filter: all → alive → dead"),
     ("s", "cycle sort: latency → proxy → status"),
-    ("e", "export alive rows to proxyforge-export.txt"),
     ("r", "re-check the selected proxy"),
+    ("R", "re-check all dead proxies"),
+    ("S", "open settings panel"),
     ("wheel", "scroll the results"),
     ("click", "select a row"),
 ];
@@ -68,7 +64,7 @@ pub fn draw(frame: &mut Frame, app: &mut Dashboard, view: &View, panel: Option<&
     draw_footer(frame, app, footer);
 
     if app.help {
-        draw_help(frame, area);
+        draw_help(frame, view, area);
     }
     if let Some(panel) = panel {
         draw_panel(frame, panel);
@@ -316,7 +312,7 @@ fn draw_footer(frame: &mut Frame, app: &Dashboard, area: Rect) {
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn draw_help(frame: &mut Frame, area: Rect) {
+fn draw_help(frame: &mut Frame, view: &View, area: Rect) {
     let popup = centered(area, 64, 74);
     frame.render_widget(Clear, popup);
 
@@ -332,6 +328,15 @@ fn draw_help(frame: &mut Frame, area: Rect) {
             Span::styled(format!("{key:<11}"), Style::new().fg(Color::Yellow)),
             Span::raw(*description),
         ]));
+        if *key == "S" {
+            lines.push(Line::from(vec![
+                Span::styled(format!("{:<11}", "e"), Style::new().fg(Color::Yellow)),
+                Span::raw(format!(
+                    "export visible alive endpoints to {}",
+                    view.export_path
+                )),
+            ]));
+        }
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
@@ -584,6 +589,37 @@ mod tests {
         assert!(screen.contains("help"));
         assert!(screen.contains("quit the dashboard"));
         assert!(screen.contains("cycle filter"));
+        assert!(screen.contains("re-check all dead proxies"));
+        assert!(screen.contains("open settings panel"));
+        assert_eq!(screen.matches("re-check the selected proxy").count(), 1);
+        assert_eq!(screen.matches("export visible alive endpoints").count(), 1);
+    }
+
+    #[test]
+    fn help_overlay_uses_configured_export_path() {
+        let mut app = Dashboard::new(0, Sort::Latency);
+        app.toggle_help();
+        let backend = ratatui::backend::TestBackend::new(100, 30);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let view = View {
+            judge: "127.0.0.1:8080".into(),
+            workers: 10,
+            show_credentials: false,
+            export_path: "custom-alive.txt".into(),
+        };
+        terminal
+            .draw(|frame| draw(frame, &mut app, &view, None))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let mut screen = String::new();
+        for y in 0..30 {
+            for x in 0..100 {
+                screen.push_str(buffer.content[(y * 100 + x) as usize].symbol());
+            }
+            screen.push('\n');
+        }
+        assert!(screen.contains("custom-alive.txt"), "{screen}");
+        assert!(!screen.contains("proxyforge-export.txt"), "{screen}");
     }
 
     #[test]

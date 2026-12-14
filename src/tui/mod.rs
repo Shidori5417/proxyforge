@@ -26,7 +26,8 @@ use crossterm::terminal::{
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::task::JoinHandle;
 
 use crate::checker::{self, CheckSettings};
 use crate::cli::Sort;
@@ -63,6 +64,208 @@ enum Action {
     Browse,
 }
 
+/// Owns all background check workers for one settings generation.
+///
+/// The initial run, dead-proxy re-runs (`R`) and single re-checks (`r`) all
+/// share this generation's cancel flag and result channel. Replacing the batch
+/// on settings apply cancels and aborts every task from the previous
+/// generation and drops its receiver so stale results never reach the new
+/// [`Dashboard`].
+struct Batch {
+    cancel: Arc<AtomicBool>,
+    sender: UnboundedSender<CheckResult>,
+    receiver: UnboundedReceiver<CheckResult>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl Batch {
+    fn start(proxies: Vec<Proxy>, settings: &Arc<CheckSettings>, concurrency: usize) -> Self {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (sender, receiver) = unbounded_channel();
+        let tasks = checker::spawn_workers(
+            proxies,
+            Arc::clone(settings),
+            concurrency.max(1),
+            Arc::clone(&cancel),
+            sender.clone(),
+        );
+        Self {
+            cancel,
+            sender,
+            receiver,
+            tasks,
+        }
+    }
+
+    /// Spawns extra workers (used by `RerunDead`) tied to the same cancel
+    /// handle and channel as the current batch.
+    fn spawn_more(
+        &mut self,
+        proxies: Vec<Proxy>,
+        settings: &Arc<CheckSettings>,
+        concurrency: usize,
+    ) {
+        self.tasks.retain(|handle| !handle.is_finished());
+        let extra = checker::spawn_workers(
+            proxies,
+            Arc::clone(settings),
+            concurrency.max(1),
+            Arc::clone(&self.cancel),
+            self.sender.clone(),
+        );
+        self.tasks.extend(extra);
+    }
+
+    /// Re-checks a single endpoint (used by `Recheck`) under the current
+    /// generation.
+    fn spawn_single(&mut self, proxy: Proxy, settings: &Arc<CheckSettings>) {
+        self.tasks.retain(|handle| !handle.is_finished());
+        let cancel = Arc::clone(&self.cancel);
+        let settings = Arc::clone(settings);
+        let sender = self.sender.clone();
+        self.tasks.push(tokio::spawn(async move {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let result = checker::check_proxy(&proxy, &settings).await;
+            if !cancel.load(Ordering::Relaxed) {
+                let _ = sender.send(result);
+            }
+        }));
+    }
+
+    async fn recv(&mut self) -> Option<CheckResult> {
+        self.receiver.recv().await
+    }
+
+    fn cancel(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        for handle in self.tasks.drain(..) {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+/// Terminal-independent state of a running TUI session.
+struct TuiState {
+    app: Dashboard,
+    view: View,
+    panel: Option<Panel>,
+    settings: Arc<CheckSettings>,
+    current: RunSettings,
+    all_proxies: Vec<Proxy>,
+    sort: Sort,
+    batch: Batch,
+}
+
+impl TuiState {
+    fn new(proxies: Vec<Proxy>, settings: Arc<CheckSettings>, config: &TuiConfig) -> Self {
+        let total = proxies.len();
+        let view = View {
+            judge: judge_label(&settings),
+            workers: config.workers,
+            show_credentials: config.show_credentials,
+            export_path: config.export_path.clone(),
+        };
+        let app = Dashboard::new(total, config.sort);
+        let current = RunSettings::from_settings(&settings, config.workers);
+        let all_proxies = proxies.clone();
+        let batch = Batch::start(proxies, &settings, current.concurrency);
+        Self {
+            app,
+            view,
+            panel: None,
+            settings,
+            current,
+            all_proxies,
+            sort: config.sort,
+            batch,
+        }
+    }
+
+    /// Executes an action and returns `true` when the dashboard should exit.
+    fn apply_action(&mut self, action: Action) -> bool {
+        match action {
+            Action::Quit => return true,
+            Action::Export => export(&mut self.app, &self.view),
+            Action::Recheck => {
+                if let Some(selected) = self.app.selected().cloned() {
+                    self.app
+                        .notice(format!("re-checking {}", selected.proxy.redacted()));
+                    self.batch.spawn_single(selected.proxy, &self.settings);
+                }
+            }
+            Action::Apply(edited) => match edited.apply(&self.settings) {
+                Ok(applied) => {
+                    self.batch.cancel();
+                    self.settings = Arc::new(applied);
+                    self.current = edited;
+                    self.app = Dashboard::new(self.all_proxies.len(), self.sort);
+                    self.batch = Batch::start(
+                        self.all_proxies.clone(),
+                        &self.settings,
+                        self.current.concurrency,
+                    );
+                    self.view.judge = judge_label(&self.settings);
+                    self.view.workers = self.current.concurrency;
+                    self.app.notice("restarted with the new settings");
+                }
+                Err(error) => {
+                    self.app.notice(format!("cannot apply: {error}"));
+                }
+            },
+            Action::OpenPanel => {
+                self.panel = Some(self.current.clone().panel());
+            }
+            Action::RerunDead => {
+                let dead = self.app.dead_proxies();
+                if dead.is_empty() {
+                    self.app.notice("no dead endpoint to re-check");
+                } else {
+                    let count = dead.len();
+                    self.batch
+                        .spawn_more(dead, &self.settings, self.current.concurrency);
+                    self.app
+                        .notice(format!("re-checking {count} dead endpoints"));
+                }
+            }
+            Action::Browse => {}
+        }
+        false
+    }
+}
+
+/// Owns the background event-reader thread and stops it on drop.
+struct EventReader {
+    cancel: Arc<AtomicBool>,
+    receiver: UnboundedReceiver<Event>,
+}
+
+impl EventReader {
+    fn start() -> Self {
+        let (sender, receiver) = unbounded_channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        spawn_event_reader(sender, Arc::clone(&cancel));
+        Self { cancel, receiver }
+    }
+
+    async fn recv(&mut self) -> Option<Event> {
+        self.receiver.recv().await
+    }
+}
+
+impl Drop for EventReader {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Runs the dashboard until the user quits.
 ///
 /// The checks keep running in the background; leaving the dashboard cancels
@@ -76,28 +279,9 @@ pub async fn run(
         bail!("--tui needs an interactive terminal; use --quiet or --format for piping");
     }
 
-    let total = proxies.len();
-    let mut view = View {
-        judge: judge_label(&settings),
-        workers: config.workers,
-        show_credentials: config.show_credentials,
-        export_path: config.export_path.clone(),
-    };
-    let mut app = Dashboard::new(total, config.sort);
     let mut session = TerminalSession::start()?;
-
-    let (result_sender, mut results) = unbounded_channel();
-    let recheck_sender = result_sender.clone();
-
-    // Everything the panel may change lives in these two, so a restart can
-    // simply rebuild the batch from the untouched endpoint list.
-    let mut settings = settings;
-    let mut current = RunSettings::from_settings(&settings, config.workers);
-    let all_proxies = proxies.clone();
-    let mut batch = spawn_batch(proxies, &settings, current.concurrency, &result_sender);
-
-    let (event_sender, mut events) = unbounded_channel();
-    spawn_event_reader(event_sender, Arc::new(AtomicBool::new(false)));
+    let mut state = TuiState::new(proxies, settings, &config);
+    let mut events = EventReader::start();
 
     let mut ticker = tokio::time::interval(Duration::from_millis(120));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -105,65 +289,27 @@ pub async fn run(
     let mut results_open = true;
     let mut events_open = true;
     let mut quit = false;
-    let mut panel: Option<Panel> = None;
 
     while !quit {
         tokio::select! {
             _ = ticker.tick() => {
-                session.draw(&mut app, &view, panel.as_ref())?;
+                session.draw(&mut state.app, &state.view, state.panel.as_ref())?;
             }
-            received = results.recv(), if results_open => {
+            received = state.batch.recv(), if results_open => {
                 match received {
-                    Some(result) => app.push(result),
+                    Some(result) => state.app.push(result),
                     None => results_open = false,
                 }
             }
             event = events.recv(), if events_open => {
                 match event {
                     Some(event) => {
-                        let action = handle_event(event, &mut app, &mut panel, &current);
-                        match action {
-                            Action::Quit => quit = true,
-                            Action::Export => export(&mut app, &view),
-                            Action::Recheck => recheck(&mut app, &settings, &recheck_sender),
-                            Action::Apply(edited) => {
-                                match edited.apply(&settings) {
-                                    Ok(applied) => {
-                                        batch.store(true, Ordering::Relaxed);
-                                        settings = Arc::new(applied);
-                                        current = edited;
-                                        app = Dashboard::new(total, config.sort);
-                                        batch = spawn_batch(
-                                            all_proxies.clone(),
-                                            &settings,
-                                            current.concurrency,
-                                            &result_sender,
-                                        );
-                                        view.judge = judge_label(&settings);
-                                        view.workers = current.concurrency;
-                                        app.notice("restarted with the new settings");
-                                    }
-                                    Err(error) => {
-                                        app.notice(format!("cannot apply: {error}"));
-                                    }
-                                }
-                            }
-                            Action::OpenPanel => {
-                                panel = Some(current.clone().panel());
-                            }
-                            Action::RerunDead => {
-                                let dead = app.dead_proxies();
-                                if dead.is_empty() {
-                                    app.notice("no dead endpoint to re-check");
-                                } else {
-                                    let count = dead.len();
-                                    spawn_batch(dead, &settings, current.concurrency, &recheck_sender);
-                                    app.notice(format!("re-checking {count} dead endpoints"));
-                                }
-                            }
-                            Action::Browse => {}
+                        let action = handle_event(event, &mut state.app, &mut state.panel, &state.current);
+                        if matches!(action, Action::Apply(_)) {
+                            results_open = true;
                         }
-                        session.draw(&mut app, &view, panel.as_ref())?;
+                        quit = state.apply_action(action);
+                        session.draw(&mut state.app, &state.view, state.panel.as_ref())?;
                     }
                     None => events_open = false,
                 }
@@ -171,26 +317,8 @@ pub async fn run(
         }
     }
 
-    batch.store(true, Ordering::Relaxed);
+    state.batch.cancel();
     Ok(())
-}
-
-/// Spawns a worker pool over the endpoints and returns its cancel flag.
-fn spawn_batch(
-    proxies: Vec<Proxy>,
-    settings: &Arc<CheckSettings>,
-    concurrency: usize,
-    sender: &UnboundedSender<CheckResult>,
-) -> Arc<AtomicBool> {
-    let cancel = Arc::new(AtomicBool::new(false));
-    let _workers = checker::spawn_workers(
-        proxies,
-        Arc::clone(settings),
-        concurrency.max(1),
-        Arc::clone(&cancel),
-        sender.clone(),
-    );
-    cancel
 }
 
 /// Short label for the header, taken from the first judge.
@@ -216,27 +344,6 @@ fn export(app: &mut Dashboard, view: &View) {
         Ok(()) => app.notice(format!("exported {count} endpoints to {path}")),
         Err(error) => app.notice(format!("cannot write {path}: {error}")),
     }
-}
-
-/// Re-checks the selected endpoint on a detached task; the result arrives
-/// through the regular channel and replaces the previous one.
-fn recheck(
-    app: &mut Dashboard,
-    settings: &Arc<CheckSettings>,
-    sender: &UnboundedSender<CheckResult>,
-) {
-    let selected = app.selected().cloned();
-    let Some(selected) = selected else {
-        return;
-    };
-    app.notice(format!("re-checking {}", selected.proxy.redacted()));
-
-    let settings = Arc::clone(settings);
-    let sender = sender.clone();
-    tokio::spawn(async move {
-        let result = checker::check_proxy(&selected.proxy, &settings).await;
-        let _ = sender.send(result);
-    });
 }
 
 /// Owns the terminal state and restores it on drop, including on panic.
@@ -680,5 +787,239 @@ mod tests {
         assert_eq!(dead.len(), 1);
         assert_eq!(dead[0].port, 2);
         let _ = Target::parse("http://example.com/");
+    }
+
+    async fn spawn_mock_http_proxy() -> std::net::SocketAddr {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stream);
+                    let mut request_line = String::new();
+                    if reader.read_line(&mut request_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut headers = Vec::new();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        headers.push(line);
+                    }
+                    let mut parts = request_line.trim_end().split(' ');
+                    let method = parts.next().unwrap_or("GET");
+                    let uri = parts.next().unwrap_or_default();
+                    let version = parts.next().unwrap_or("HTTP/1.1");
+                    let Ok(url) = url::Url::parse(uri) else {
+                        return;
+                    };
+                    let host = url.host_str().unwrap_or("127.0.0.1");
+                    let port = url.port_or_known_default().unwrap_or(80);
+                    let path = url.path();
+
+                    let client = reader.into_inner();
+                    if let Ok(mut upstream) = TcpStream::connect((host, port)).await {
+                        let mut forwarded = format!("{method} {path} {version}\r\n");
+                        for header in headers {
+                            forwarded.push_str(&header);
+                        }
+                        forwarded.push_str("Connection: close\r\n\r\n");
+                        let _ = upstream.write_all(forwarded.as_bytes()).await;
+                        let (mut cr, mut cw) = client.into_split();
+                        let (mut ur, mut uw) = upstream.into_split();
+                        let _ = tokio::join!(
+                            tokio::io::copy(&mut cr, &mut uw),
+                            tokio::io::copy(&mut ur, &mut cw),
+                        );
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn rerun_dead_is_cancelled_and_isolated_when_settings_are_applied() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let proxy_addr = spawn_mock_http_proxy().await;
+
+        // Old judge: 1st request fails immediately (503) so the initial batch
+        // marks the proxy dead; 2nd request (from RerunDead) blocks until
+        // released so Apply definitely happens while RerunDead is in flight.
+        let old_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let old_judge_addr = old_listener.local_addr().unwrap();
+        let old_hits = Arc::new(AtomicUsize::new(0));
+        let rerun_in_flight = Arc::new(Notify::new());
+        let release_old = Arc::new(Notify::new());
+        {
+            let old_hits = Arc::clone(&old_hits);
+            let rerun_in_flight = Arc::clone(&rerun_in_flight);
+            let release_old = Arc::clone(&release_old);
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = old_listener.accept().await {
+                    let old_hits = Arc::clone(&old_hits);
+                    let rerun_in_flight = Arc::clone(&rerun_in_flight);
+                    let release_old = Arc::clone(&release_old);
+                    tokio::spawn(async move {
+                        let mut reader = BufReader::new(stream);
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n"
+                            {
+                                break;
+                            }
+                        }
+                        let hit = old_hits.fetch_add(1, Ordering::SeqCst);
+                        if hit >= 1 {
+                            rerun_in_flight.notify_one();
+                            release_old.notified().await;
+                        }
+                        let mut stream = reader.into_inner();
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    });
+                }
+            });
+        }
+
+        // New judge: always responds 200 with a distinct exit IP.
+        let new_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let new_judge_addr = new_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = new_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stream);
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let body = r#"{"origin":"203.0.113.99","headers":{}}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let mut stream = reader.into_inner();
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        let proxy = Proxy::new(Protocol::Http, "127.0.0.1", proxy_addr.port());
+        let initial_settings = Arc::new(CheckSettings {
+            judges: vec![Target::parse(&format!("http://{old_judge_addr}/get")).unwrap()],
+            timeout: Duration::from_secs(3),
+            retries: 0,
+            expect: None,
+            detect: false,
+            geo: None,
+            anonymity: true,
+            local_ip: Some("198.51.100.1".into()),
+        });
+        let config = TuiConfig {
+            workers: 2,
+            show_credentials: false,
+            sort: Sort::Latency,
+            export_path: "proxyforge-export.txt".into(),
+        };
+
+        let mut state = TuiState::new(vec![proxy.clone()], initial_settings, &config);
+
+        // Wait for the initial batch to mark the proxy dead.
+        let initial = tokio::time::timeout(Duration::from_secs(3), state.batch.recv())
+            .await
+            .expect("initial result timed out")
+            .expect("channel open");
+        assert!(!initial.alive);
+        state.app.push(initial);
+        assert_eq!(state.app.dead(), 1);
+
+        // Start RerunDead (R) and wait until its worker is actively talking to old_judge.
+        let old_cancel = Arc::clone(&state.batch.cancel);
+        let old_sender = state.batch.sender.clone();
+        assert!(!old_cancel.load(Ordering::Relaxed));
+
+        state.apply_action(Action::RerunDead);
+        tokio::time::timeout(Duration::from_secs(3), rerun_in_flight.notified())
+            .await
+            .expect("RerunDead worker should hit old judge");
+
+        // Also queue an unread stale result on the old channel to ensure it is dropped.
+        old_sender
+            .send(CheckResult::dead(
+                proxy.clone(),
+                Duration::from_millis(1),
+                "stale buffered result",
+            ))
+            .unwrap();
+
+        // Apply new settings pointing to new_judge (S + Enter).
+        let mut edited = state.current.clone();
+        edited.judges = format!("http://{new_judge_addr}/get");
+        state.apply_action(Action::Apply(edited));
+
+        // The shared cancel handle used by RerunDead must now be set.
+        assert!(old_cancel.load(Ordering::Relaxed));
+        // Old senders can no longer deliver anything because the old receiver was dropped.
+        assert!(
+            old_sender
+                .send(CheckResult::dead(
+                    proxy,
+                    Duration::from_millis(1),
+                    "late stale result",
+                ))
+                .is_err()
+        );
+
+        // Release the blocked old judge handler so any leaked worker would try to report.
+        release_old.notify_waiters();
+
+        // The new Dashboard receives only the fresh alive result from new_judge.
+        let fresh = tokio::time::timeout(Duration::from_secs(3), state.batch.recv())
+            .await
+            .expect("new batch result timed out")
+            .expect("new channel open");
+        state.app.push(fresh);
+
+        assert_eq!(state.app.checked(), 1);
+        assert_eq!(state.app.alive(), 1);
+        assert_eq!(state.app.dead(), 0);
+        assert_eq!(
+            state.app.visible()[0].exit_ip.as_deref(),
+            Some("203.0.113.99")
+        );
+
+        // Confirm no late stale result arrives on the new batch channel.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), state.batch.recv())
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn event_reader_drop_sets_cancel_flag() {
+        let (_sender, receiver) = unbounded_channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let reader = EventReader {
+            cancel: Arc::clone(&cancel),
+            receiver,
+        };
+        assert!(!cancel.load(Ordering::Relaxed));
+        drop(reader);
+        assert!(cancel.load(Ordering::Relaxed));
     }
 }
