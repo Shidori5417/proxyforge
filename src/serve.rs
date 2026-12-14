@@ -10,8 +10,7 @@
 //! tunnels are opaque byte streams: one tunnel is one pick.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -40,12 +39,16 @@ pub struct ServeConfig {
     pub rotate_on_error: bool,
 }
 
+struct RotationState {
+    /// Requests and tunnels accepted so far; drives rotation.
+    served: usize,
+    /// Pool index currently in use in random mode (re-drawn every `rotate`).
+    random_base: usize,
+}
+
 struct ServeState {
     pool: Vec<Proxy>,
-    /// Requests and tunnels accepted so far; drives rotation.
-    counter: AtomicUsize,
-    /// Pool index currently in use in random mode (re-drawn every `rotate`).
-    random_base: AtomicUsize,
+    rotation: Mutex<RotationState>,
     config: ServeConfig,
     timeout: Duration,
 }
@@ -55,19 +58,19 @@ impl ServeState {
     /// from. Sequential mode moves one step every `rotate` requests; random
     /// mode draws a fresh random member every `rotate` requests.
     fn next_base(&self) -> usize {
-        let served = self.counter.fetch_add(1, Ordering::Relaxed);
-        self.base_for(served)
-    }
-
-    fn base_for(&self, served: usize) -> usize {
         let length = self.pool.len().max(1);
         let rotate = self.config.rotate.max(1);
+        let mut rotation = self
+            .rotation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let served = rotation.served;
+        rotation.served = served.wrapping_add(1);
         if self.config.random {
             if served % rotate == 0 {
-                self.random_base
-                    .store(fastrand::usize(..length), Ordering::Relaxed);
+                rotation.random_base = fastrand::usize(..length);
             }
-            self.random_base.load(Ordering::Relaxed) % length
+            rotation.random_base % length
         } else {
             (served / rotate) % length
         }
@@ -97,8 +100,10 @@ pub async fn start(
 
     let state = Arc::new(ServeState {
         pool,
-        counter: AtomicUsize::new(0),
-        random_base: AtomicUsize::new(0),
+        rotation: Mutex::new(RotationState {
+            served: 0,
+            random_base: 0,
+        }),
         config,
         timeout,
     });
@@ -146,7 +151,14 @@ async fn handle_client(mut client: TcpStream, state: &ServeState) -> Result<()> 
         let (host, port) = parse_connect_target(&uri)?;
         let base = state.next_base();
         let mut upstream =
-            connect_upstream(state, base, &host, port, Tunnel::Yes, "", &[], &[]).await?;
+            match connect_upstream(state, base, &host, port, Tunnel::Yes, "", &[], &[]).await {
+                Ok(stream) => stream,
+                Err(error) => {
+                    let _ = write_bad_gateway(&mut client).await;
+                    let _ = client.shutdown().await;
+                    return Err(error);
+                }
+            };
         client
             .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
             .await?;
@@ -162,7 +174,7 @@ async fn handle_client(mut client: TcpStream, state: &ServeState) -> Result<()> 
 
     let target = absolute_target(&uri)?;
     let base = state.next_base();
-    let upstream = connect_upstream(
+    let upstream = match connect_upstream(
         state,
         base,
         &target.host,
@@ -172,7 +184,15 @@ async fn handle_client(mut client: TcpStream, state: &ServeState) -> Result<()> 
         &head,
         &leftover,
     )
-    .await?;
+    .await
+    {
+        Ok(stream) => stream,
+        Err(error) => {
+            let _ = write_bad_gateway(&mut client).await;
+            let _ = client.shutdown().await;
+            return Err(error);
+        }
+    };
     relay_http(client, upstream, method.eq_ignore_ascii_case("HEAD")).await
 }
 
@@ -478,15 +498,17 @@ fn parse_connect_target(uri: &str) -> Result<(String, u16)> {
     let (host, port) = uri
         .rsplit_once(':')
         .with_context(|| format!("malformed CONNECT target `{uri}`"))?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() {
+        bail!("malformed CONNECT target `{uri}`");
+    }
     let port: u16 = port
         .parse()
         .with_context(|| format!("malformed CONNECT target `{uri}`"))?;
-    Ok((
-        host.trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_string(),
-        port,
-    ))
+    if port == 0 {
+        bail!("malformed CONNECT target `{uri}`");
+    }
+    Ok((host.to_string(), port))
 }
 
 /// Parses an absolute-form request URI into a [`Target`].
@@ -512,6 +534,9 @@ mod tests {
     fn rejects_malformed_connect_targets() {
         assert!(parse_connect_target("no-port").is_err());
         assert!(parse_connect_target("host:notaport").is_err());
+        assert!(parse_connect_target(":443").is_err());
+        assert!(parse_connect_target("[]:443").is_err());
+        assert!(parse_connect_target("example.com:0").is_err());
     }
 
     #[test]
@@ -588,8 +613,10 @@ mod tests {
             pool: (1..=pool_size)
                 .map(|port| Proxy::new(crate::proxy::Protocol::Http, "10.0.0.1", port))
                 .collect(),
-            counter: AtomicUsize::new(0),
-            random_base: AtomicUsize::new(0),
+            rotation: Mutex::new(RotationState {
+                served: 0,
+                random_base: 0,
+            }),
             config: ServeConfig {
                 bind: "127.0.0.1:0".parse().unwrap(),
                 rotate,
@@ -664,6 +691,25 @@ mod tests {
                 .collect();
             assert!(ports.iter().all(|port| *port == ports[0]), "{ports:?}");
         }
+    }
+
+    #[test]
+    fn concurrent_random_rotation_shares_one_base_per_interval() {
+        let state = Arc::new(state(50, 8, true));
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let state = Arc::clone(&state);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    state.next_base()
+                })
+            })
+            .collect();
+
+        let bases: Vec<usize> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(bases.iter().all(|base| *base == bases[0]), "{bases:?}");
     }
 
     #[test]
