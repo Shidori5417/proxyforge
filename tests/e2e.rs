@@ -984,3 +984,201 @@ async fn serve_random_rotation_uses_the_whole_pool() {
 
     task.abort();
 }
+
+/// Judge that returns 503 for the first `fail_count` requests and 200 after.
+async fn spawn_flaky_judge(fail_count: usize) -> (SocketAddr, Arc<AtomicUsize>) {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&hits);
+    let address = spawn(move |stream| {
+        let hits = Arc::clone(&seen);
+        async move {
+            let mut reader = BufReader::new(stream);
+            let _ = read_head(&mut reader).await;
+            let attempt = hits.fetch_add(1, Ordering::SeqCst);
+            let mut stream = reader.into_inner();
+            if attempt < fail_count {
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            } else {
+                let body = r#"{"origin":"203.0.113.7","headers":{}}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        }
+    })
+    .await;
+    (address, hits)
+}
+
+#[tokio::test]
+async fn serve_sends_502_when_plain_http_upstream_connect_fails() {
+    // Accepting and immediately closing breaks the SOCKS5 handshake inside
+    // connect_upstream() without depending on OS-specific refused-port delays.
+    let broken_a = spawn(|_stream| async move {}).await;
+    let broken_b = spawn(|_stream| async move {}).await;
+
+    for rotate_on_error in [false, true] {
+        let config = ServeConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            rotate: 1,
+            random: false,
+            rotate_on_error,
+        };
+        let pool = vec![
+            Proxy::new(Protocol::Socks5, "127.0.0.1", broken_a.port()),
+            Proxy::new(Protocol::Socks5, "127.0.0.1", broken_b.port()),
+        ];
+        let (address, task) = serve::start(pool, config, Duration::from_secs(2))
+            .await
+            .unwrap();
+
+        let response = exchange(address, &keep_alive_get("/fail")).await;
+        assert!(
+            response.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
+            "rotate_on_error={rotate_on_error}, got: {response:?}"
+        );
+        assert!(response.contains("Connection: close"), "{response:?}");
+        assert!(response.contains("Content-Length: 0"), "{response:?}");
+
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn serve_sends_502_when_connect_tunnel_upstream_fails() {
+    // Reject CONNECT tunnels upstream so connect_upstream() fails for Tunnel::Yes.
+    let rejecting_proxy = spawn(|stream| async move {
+        let mut reader = BufReader::new(stream);
+        let _ = read_head(&mut reader).await;
+        let mut client = reader.into_inner();
+        let _ = client
+            .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+            .await;
+    })
+    .await;
+
+    for rotate_on_error in [false, true] {
+        let config = ServeConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            rotate: 1,
+            random: false,
+            rotate_on_error,
+        };
+        let pool = vec![Proxy::new(
+            Protocol::Http,
+            "127.0.0.1",
+            rejecting_proxy.port(),
+        )];
+        let (address, task) = serve::start(pool, config, Duration::from_secs(2))
+            .await
+            .unwrap();
+
+        let response = exchange(
+            address,
+            "CONNECT example.invalid:443 HTTP/1.1\r\nHost: example.invalid:443\r\n\r\n",
+        )
+        .await;
+        assert!(
+            response.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
+            "rotate_on_error={rotate_on_error}, got: {response:?}"
+        );
+
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn serve_sends_502_when_upstream_connect_times_out() {
+    // Silent SOCKS5 mock stalls the handshake until serve's timeout expires.
+    let silent = spawn(|stream| async move {
+        let _hold = stream;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    })
+    .await;
+
+    let config = ServeConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        rotate: 1,
+        random: false,
+        rotate_on_error: false,
+    };
+    let pool = vec![Proxy::new(Protocol::Socks5, "127.0.0.1", silent.port())];
+    let (address, task) = serve::start(pool, config, Duration::from_millis(120))
+        .await
+        .unwrap();
+
+    let response = exchange(address, &keep_alive_get("/timeout")).await;
+    assert!(
+        response.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
+        "got: {response:?}"
+    );
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn detect_rotates_judges_on_retry_across_protocols() {
+    let broken = spawn_broken_judge().await;
+    let good = spawn_judge(Vec::new()).await;
+
+    let http_addr = spawn_http_proxy().await;
+    let socks5_addr = spawn_socks5(None).await;
+    let socks4_addr = spawn_socks4().await;
+
+    let mut cfg = settings(good);
+    cfg.judges = vec![
+        Target::parse(&format!("http://{broken}/get")).unwrap(),
+        Target::parse(&format!("http://{good}/get")).unwrap(),
+    ];
+    cfg.timeout = Duration::from_millis(400);
+    cfg.detect = true;
+    cfg.retries = 1;
+
+    for (addr, expected) in [
+        (http_addr, Protocol::Http),
+        (socks5_addr, Protocol::Socks5),
+        (socks4_addr, Protocol::Socks4),
+    ] {
+        let bare: Proxy = format!("127.0.0.1:{}", addr.port()).parse().unwrap();
+        assert!(bare.inferred);
+        let result = check_proxy(&bare, &cfg).await;
+        assert!(
+            result.alive,
+            "expected {expected:?} to succeed via second judge, error: {:?}",
+            result.error
+        );
+        assert_eq!(result.proxy.protocol, expected);
+    }
+}
+
+#[tokio::test]
+async fn detect_honours_retries_against_flaky_judge() {
+    let (flaky, hits) = spawn_flaky_judge(1).await;
+    let socks5_addr = spawn_socks5(None).await;
+    let bare: Proxy = format!("127.0.0.1:{}", socks5_addr.port()).parse().unwrap();
+
+    let mut cfg = settings(flaky);
+    cfg.detect = true;
+    cfg.retries = 1;
+
+    let result = check_proxy(&bare, &cfg).await;
+    assert!(result.alive, "error: {:?}", result.error);
+    assert_eq!(result.proxy.protocol, Protocol::Socks5);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // With retries = 0 and a judge that fails the first attempt, detection fails.
+    let (always_fail_first, single_hits) = spawn_flaky_judge(1).await;
+    let mut no_retry_cfg = settings(always_fail_first);
+    no_retry_cfg.detect = true;
+    no_retry_cfg.retries = 0;
+
+    let failed = check_proxy(&bare, &no_retry_cfg).await;
+    assert!(!failed.alive);
+    assert_eq!(single_hits.load(Ordering::SeqCst), 1);
+}
